@@ -1,12 +1,19 @@
 // ==UserScript==
 // @name         List Of Albums - Player Injection
-// @version      1.5
+// @version      1.6
 // @description  try to take over the world!
 // @author       You
 // @match        https://en.wikipedia.org/wiki/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=wikipedia.org
 // @updateURL    https://raw.githubusercontent.com/Jbudone/greasemonkey/refs/heads/main/wikialbums.user.js
 // @downloadURL  https://raw.githubusercontent.com/Jbudone/greasemonkey/refs/heads/main/wikialbums.user.js
+// @require      https://cdn.jsdelivr.net/npm/umbrellajs
+// @grant        unsafeWindow
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @connect      nodewebsocket.glitchy.me
 // ==/UserScript==
 
 // TODO:
@@ -24,7 +31,44 @@
 
     console.log("TESTING GREASEMONKEY UPDATE: 8");
 
-    let youtubeApiKey = '';
+    // Small server that keeps the listening history and does the YouTube searches. It only answers with an access token,
+    // which is stored in Tampermonkey (menu: "Set access token"). Never put the token in this file: the repo is public.
+    const API = 'https://nodewebsocket.glitchy.me/wikialbums';
+
+    function api(method, path, data) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method,
+                url: API + path,
+                headers: {
+                    'CF-Access-Client-Id': GM_getValue('accessId', ''),
+                    'CF-Access-Client-Secret': GM_getValue('accessSecret', ''),
+                    'Content-Type': 'application/json'
+                },
+                data: data ? JSON.stringify(data) : undefined,
+                anonymous: true,
+                redirect: 'error',
+                timeout: 15000,
+                onload: (r) => {
+                    if (r.status !== 200) return reject(new Error(`wikialbums server: ${r.status}`));
+                    try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(e); }
+                },
+                onerror: () => reject(new Error('wikialbums server: no connection')),
+                ontimeout: () => reject(new Error('wikialbums server: timed out'))
+            });
+        });
+    }
+
+    GM_registerMenuCommand('Set access token', () => {
+        const id = prompt('Client ID (ends in .access)');
+        const secret = id && prompt('Client Secret');
+        if (!id || !secret) return;
+        // Accept the whole header line too, as Cloudflare shows it.
+        const clean = (v) => v.replace(/^\s*CF-Access-Client-(Id|Secret)\s*:/i, '').trim();
+        GM_setValue('accessId', clean(id));
+        GM_setValue('accessSecret', clean(secret));
+        location.reload();
+    });
 
     let wikiPageYear = 0;
     let savedHistory = {};
@@ -37,29 +81,143 @@
 
     };
 
+    const STYLE = `
+        <style id='player-styles'>
+        #player-container {
+            position: fixed;
+            display: flex;
+            flex-direction: column;
+            z-index: 100;
+
+            width: 100%;
+            height: 20%;
+            top: 0px;
+
+            background: #000;
+        }
+
+        #player-container.dropped {
+            height: 80%;
+        }
+
+        #player-main {
+            display: flex;
+
+            background: #F00;
+        }
+
+        #player-main-bestsong {
+            flex: auto;
+        }
+
+        #player-main-details {
+            flex: auto;
+        }
+
+        #player-main-nextalbum {
+            flex: auto;
+        }
+
+        #player-ctrls {
+            display: flex;
+
+            background: #0F0;
+        }
+
+        #player-ctrls-backward {
+            flex: auto;
+        }
+
+        #player-ctrls-seekandpauseresume {
+            flex: auto;
+        }
+
+        #player-ctrls-forward {
+            flex: auto;
+        }
+
+        #player-dropdown {
+            position:fixed;
+
+            background: #00F;
+        }
+
+        #yt-iframe {
+            height: 100%;
+        }
+
+        .viewed-album {
+            color: green;
+            font-weight: bold;
+            background-color: bisque;
+        }
+
+        .viewing-album {
+            font-weight: bold;
+            background-color: green;
+        }
+
+        .btn:hover {
+            cursor: pointer;
+            font-weight: bold;
+        }
+        </style>
+    `;
+
+    const HTML = `
+        <div id='player-container'>
+            <div id='player-yt'></div>
+            <div id='player-main'>
+                <div id='player-main-bestsong'>
+                    <span id='player-main-bestsong-btn' class='btn'> POPULAR SONG </span>
+                </div>
+                <div id='player-main-details'>
+                    ARTIST ALBUM AND HITS
+                </div>
+                <div id='player-main-nextalbum'>
+                    <span id='player-main-nextalbum-btn' class='btn'> NEXT ALBUM </span>
+                </div>
+            </div>
+            <div id='player-ctrls'>
+                <div id='player-ctrls-backward'>
+                    <span id='player-ctrls-backward-btn' class='btn'> BACKWARD </span>
+                </div>
+                <div id='player-ctrls-seekandpauseresume'>
+                    <div id='player-ctrls-seek'>
+                        <span id='player-ctrls-seek-btn'> SEEK </span>
+                    </div>
+                    <div id='player-ctrls-pauseresume'>
+                        <span id='player-ctrls-pauseresume-btn' class='btn'> PAUSE RESUME </span>
+                    </div>
+                </div>
+                <div id='player-ctrls-forward'>
+                    <span id='player-ctrls-forward-btn' class='btn'> FORWARD </span>
+                </div>
+            </div>
+            <div id='player-dropdown'>
+                <span id='player-dropdown-btn' class='btn'> DROPDOWN </span>
+            </div>
+        </div>
+    `;
+
+    const onAlbumSelectCbs = [];
+    function onAlbumSelect(fn) {
+        onAlbumSelectCbs.length = 0;
+        onAlbumSelectCbs.push(fn);
+    }
+
+    function doAlbumSelect(data) {
+        for (let i = 0; i < onAlbumSelectCbs.length; ++i) {
+            onAlbumSelectCbs[i](data);
+        }
+    }
+
     // Function to fetch player embed code from YouTube API
     async function fetchFromYoutube(artist, album) {
-        const query = encodeURIComponent(`${album} ${artist}`);
-
-        // Video
-        //const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${query}&type=video&key=${youtubeApiKey}`;
-
-        // Playlist
-        const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${query}&type=playlist&key=${youtubeApiKey}`;
-
-
         try {
-            const response = await fetch(url);
-            const data = await response.json();
-            if (data.items.length > 0) {
-
-                // Video
-                //const videoId = data.items[0].id.videoId;
-                //return `<iframe width="560" height="315" src="https://www.youtube.com/embed/${videoId}" frameborder="0" allowfullscreen></iframe>`;
-
-                // Playlist
-                const playlistId = data.items[0].id.playlistId;
-                return `<iframe id='yt-iframe' width="100%" height="115" src="https://www.youtube.com/embed/videoseries?list=${playlistId}&enablejsapi=1" frameborder="0" allowfullscreen></iframe>`;
+            const { playlistId } = await api('GET', `/playlist?artist=${encodeURIComponent(artist)}&album=${encodeURIComponent(album)}`);
+            if (playlistId) {
+                return `<iframe id='yt-iframe' width="100%" height="115" src="https://www.youtube.com/embed/videoseries?list=${encodeURIComponent(playlistId)}&enablejsapi=1" frameborder="0" allowfullscreen></iframe>`;
             }
         } catch (error) {
             console.error('Error fetching from YouTube:', error);
@@ -135,8 +293,9 @@
         return savedHistory && savedHistory[artist] && savedHistory[artist][album];
     }
 
-    function createButton(artistCell, albumCell, artist, album) {
+    function createButton(id, artistCell, albumCell, artist, album) {
         const button = document.createElement('button');
+        button.id = id;
         button.textContent = 'Play Album';
 
         button.dataset.artist = artist;
@@ -169,13 +328,14 @@
 
                 // already playing, close
                 console.log("Closing player");
-                //const playerDiv = artistCell.querySelector('.player-container');
-                const playerDiv = document.body.querySelector('.player-container');
-                if (playerDiv) {
-                    //artistCell.removeChild(playerDiv);
-                    //document.body.removeChild(playerDiv);
-                    playerDiv.remove();
-                }
+                // FIXME
+                u('#player-yt').html('');
+                //const playerDiv = document.body.querySelector('#player-container');
+                //if (playerDiv) {
+                //    //artistCell.removeChild(playerDiv);
+                //    //document.body.removeChild(playerDiv);
+                //    playerDiv.remove();
+                //}
 
                 const singlesDiv = albumCell.querySelector('.singles-container');
                 if (singlesDiv) {
@@ -185,18 +345,18 @@
                 button.dataset.isPlayerActive = 'false';
 
                 // Save history
-                const artist = button.dataset.artist, artistComponent = encodeURIComponent(artist);
-                const album = button.dataset.album, albumComponent = encodeURIComponent(album);
+                const artist = button.dataset.artist;
+                const album = button.dataset.album;
                 if (!savedHistory[artist]) savedHistory[artist] = {};
                 savedHistory[artist][album] = true;
                 const th = button.parentElement.parentElement;
                 th.classList.add('viewed-album');
                 th.classList.remove('viewing-album');
 
-                const savedHistoryResponse  = await (await fetch(`https://nodewebsocket.glitchy.me/dbAction?proj=wikialbums&action=addHistory&year=${wikiPageYear}&artist=${artistComponent}&album=${albumComponent}`)).text();
-                //let = await fetch(`https://nodewebsocket.glitchy.me/dbAction?proj=wikialbums&action=addHistory&year=${wikiPageYear}&artist=${artistComponent}&album=${albumComponent}`);
-                //let response = await savedHistoryResponse.text();
-                console.log(savedHistoryResponse);
+                if (wikiPageYear) {
+                    api('POST', '/history', { year: wikiPageYear, artist, album })
+                        .catch((e) => console.error('Album not saved to history:', e));
+                }
             };
 
 
@@ -209,15 +369,20 @@
             const album = this.dataset.album;
             const playerCode = await fetchPlayer(artist, album);
             if (playerCode) {
-                const playerDiv = document.createElement('div');
+                // FIXME
+                //const playerDiv = document.createElement('div');
+                console.log('a');
                 const th = button.parentElement.parentElement;
                 th.classList.add('viewing-album');
-                playerDiv.innerHTML = playerCode;
-                playerDiv.classList.add('player-container');
-                //artistCell.appendChild(playerDiv);
-                document.body.prepend(playerDiv);
+                u('#player-yt').html(playerCode);
+                console.log('b');
+                //playerDiv.innerHTML = playerCode;
+                //playerDiv.classList.add('player-container');
+                ////artistCell.appendChild(playerDiv);
+                //document.body.prepend(playerDiv);
                 button.textContent = 'Close Player';
                 button.dataset.isPlayerActive = 'true';
+                console.log('c');
 
                 let albumLink = albumCell.querySelector('a');
                 if (albumLink) {
@@ -230,6 +395,9 @@
 
                 // NOTE: YT belongs to a separate realm than userscript; so these events need to be specified in our injected script
                 var player = new YT.Player('yt-iframe', YTPlayerEvents);
+                doAlbumSelect({
+                    activePlayer
+                });
             }
 
 
@@ -248,41 +416,40 @@
     }
 
     function addStyles() {
-        var styleEl = document.createElement('style');
-        var style = `
-            .player-container {
-                position: fixed;
-                z-index: 100;
-                width: 100%;
-                height: 20%;
-                top: 0px;
-            }
+        u('body').append(STYLE);
+    }
 
-            .player-container:hover {
-                height: 80%;
-            }
+    function addPlayer() {
+        u('body').prepend(HTML);
 
-            #yt-iframe {
-                height: 100%;
-            }
+        u('#player-container').data({ dropped: '0' });
 
-            .viewed-album {
-                color: green;
-                font-weight: bold;
-                background-color: bisque;
-            }
+        u('#player-dropdown-btn').on('click', () => {
+            const el = u('#player-container');
+            el.toggleClass('dropped');
+        });
 
-            .viewing-album {
-                font-weight: bold;
-                background-color: green;
-            }
-        `;
-        styleEl.innerText = style;
-        document.head.appendChild(styleEl);
+        onAlbumSelect((data) => {
+            console.log('onAlbumSelect');
+            const button = data.activePlayer.button;
+            console.log(button.dataset.nextButtonId);
+            const nextAlbumBtn = u('#' + button.dataset.nextButtonId).first();
+            u('#player-main-nextalbum-btn').text(`Next Album: ${nextAlbumBtn.dataset.artist} - ${nextAlbumBtn.dataset.album}`);
+            u('#player-main-nextalbum-btn').on('click', (player) => {
+                console.log('Clicking next button');
+                if (nextAlbumBtn) {
+                    console.log('Do Click');
+                    nextAlbumBtn.click();
+                }
+            });
+        });
     }
 
     function addButtonsToTables() {
         const rows = document.querySelectorAll('.wikitable tbody tr');
+
+        let totalButtons = 0;
+        let previousButton = null;
         rows.forEach(row => {
             let validRow = false;
             let artist = "", album = "";
@@ -300,8 +467,15 @@
             if (validRow) {
                 artist = artistCell.innerText;
                 album = albumCell.innerText;
-                const button = createButton(artistCell, albumCell, artist, album);
+                const id = `wikialbum-button-${totalButtons}`;
+                const button = createButton(id, artistCell, albumCell, artist, album);
                 artistCell.appendChild(button);
+                ++totalButtons;
+
+                if (previousButton) {
+                    previousButton.dataset.nextButtonId = id;
+                    button.dataset.previousButtonId = previousButton.id;
+                }
 
                 // Show button on hover
                 artistCell.onmouseenter = () => button.style.display = '';
@@ -312,6 +486,8 @@
                 if (viewedAlbum) {
                     row.classList.add('viewed-album');
                 }
+
+                previousButton = button;
             }
         });
 
@@ -385,32 +561,62 @@
         waitUntilDependenciesReady();
     }
 
-    async function initialLoad() {
+    async function loadStorage() {
       
-        // fetch api key
-        const youtubeApiKeyResponse = await (await fetch(`https://nodewebsocket.glitchy.me/vaultSecret?key=youtube-apikey`)).text();
-        youtubeApiKey = JSON.parse(youtubeApiKeyResponse).secret;
-      	console.log(youtubeApiKey);
-
         const yearPart = window.location.pathname.match(/List_of_(\d+)_albums/);
         wikiPageYear = (yearPart && yearPart.length == 2) ? yearPart[1] : 0;
 
         // fetch saved history
-        const savedHistoryResponse = await (await fetch(`https://nodewebsocket.glitchy.me/dbAction?proj=wikialbums&action=history&year=${wikiPageYear}`)).text();
-        console.log(savedHistoryResponse);
-        let savedHistoryRaw = JSON.parse(savedHistoryResponse);
-        console.log(savedHistoryRaw);
+        let savedHistoryRaw = [];
+        if (wikiPageYear) {
+            try { savedHistoryRaw = await api('GET', `/history?year=${wikiPageYear}`); }
+            catch (e) { console.error('Could not load history:', e); }
+        }
 
         savedHistory = {}; // { artist[] {album} }
         for (let i = 0; i < savedHistoryRaw.length; ++i) {
-            const artist = decodeURIComponent(savedHistoryRaw[i].artist);
-            const album = decodeURIComponent(savedHistoryRaw[i].album);
+            const artist = savedHistoryRaw[i].artist;
+            const album = savedHistoryRaw[i].album;
             if (!savedHistory[artist]) { savedHistory[artist] = {}; }
             savedHistory[artist][album] = true;
         }
+    }
+
+    async function addScripts() {
+        // NOTE: this might work via tampernonkey @require instead
+        
+        return new Promise((resolve) => {
+
+            u('main').attr('style', 'background: #F00' );
+            /*
+            var scriptEl = document.createElement('script');
+            scriptEl.id = 'script-umbrellajs';
+            scriptEl.src = 'https://cdn.jsdelivr.net/npm/umbrellajs';
+
+            scriptEl.onload = () => {
+                console.log("Umbrella has been loaded");
+                debugger;
+                unsafeWindow['u'] = u;
+                resolve();
+            };
+            document.head.appendChild(scriptEl);
+            */
+            resolve();
+        });
+    }
+
+    async function bootstrap() {
+
+        //await addScripts();
 
         addStyles();
+        addPlayer();
         addButtonsToTables();
+    }
+
+    async function initialLoad() {
+        await loadStorage();
+        await bootstrap();
     };
 
     console.log("JOSH: LOADED SCRIPT");
